@@ -3,6 +3,7 @@ from typing import TypedDict, Annotated
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mistralai import ChatMistralAI
+from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from dotenv import load_dotenv
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -14,6 +15,7 @@ from langchain_core.tools import tool
 import math
 import requests
 from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.embeddings import FastEmbedEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -25,8 +27,26 @@ from langgraph.types import interrupt, Command
 load_dotenv()
 
 
-# Prefer Mistral (has credits), else OpenAI, else Gemini
-if os.getenv("MISTRAL_API_KEY"):
+# Prefer a free local Ollama model, then Grok (xAI), Mistral, OpenAI, else Gemini
+llm_provider = os.getenv("LLM_PROVIDER", "ollama").lower()
+grok_api_key = os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY")
+
+if llm_provider == "ollama":
+    llm = ChatOllama(
+        model=os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b"),
+        base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        temperature=0.7,
+        keep_alive=-1,
+    )
+elif grok_api_key:
+    # xAI's API is OpenAI-compatible. Keys from console.x.ai start with "xai-".
+    llm = ChatOpenAI(
+        model=os.getenv("GROK_MODEL", "grok-4.7"),
+        temperature=0.7,
+        api_key=grok_api_key,
+        base_url=os.getenv("GROK_BASE_URL", "https://api.x.ai/v1"),
+    )
+elif os.getenv("MISTRAL_API_KEY"):
     llm = ChatMistralAI(model="open-mistral-nemo", temperature=0.7)
 elif os.getenv("OPENAI_API_KEY"):
     llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.7)
@@ -34,11 +54,8 @@ else:
     llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7)
 
 
-# Embeddings model
-if os.getenv("OPENAI_API_KEY"):
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-else:
-    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+# Embeddings model: local and free, no API key needed (works with Grok-only setups)
+embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
 
 
