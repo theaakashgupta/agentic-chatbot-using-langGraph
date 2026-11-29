@@ -27,16 +27,35 @@ from langgraph.types import interrupt, Command
 load_dotenv()
 
 
-# Prefer a free local Ollama model, then Grok (xAI), Mistral, OpenAI, else Gemini
+# Prefer a free local Ollama model; if it is not running (e.g. Streamlit Cloud),
+# fall back to a free keyless endpoint so no secrets are required.
 llm_provider = os.getenv("LLM_PROVIDER", "ollama").lower()
 grok_api_key = os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY")
+ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
-if llm_provider == "ollama":
+
+def ollama_available(base_url):
+    try:
+        response = requests.get(f"{base_url}/api/tags", timeout=2)
+        return response.ok
+    except Exception:
+        return False
+
+
+if llm_provider == "ollama" and ollama_available(ollama_base_url):
     llm = ChatOllama(
         model=os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b"),
-        base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        base_url=ollama_base_url,
         temperature=0.7,
         keep_alive=-1,
+    )
+elif llm_provider in ("ollama", "pollinations"):
+    # Anonymous tier: no API key needed.
+    llm = ChatOpenAI(
+        model=os.getenv("POLLINATIONS_MODEL", "openai"),
+        api_key="keyless",
+        base_url="https://text.pollinations.ai/openai",
+        temperature=0.7,
     )
 elif grok_api_key:
     # xAI's API is OpenAI-compatible. Keys from console.x.ai start with "xai-".
@@ -101,8 +120,11 @@ def rag_tool(query: str) -> str:
     Args:
         query: The question or search query used to retrieve PDF content.
     """
-    retriever = get_retriever()
-    documents = retriever.invoke(query)
+    try:
+        retriever = get_retriever()
+        documents = retriever.invoke(query)
+    except Exception:
+        return "No PDF has been uploaded yet, or the document index is unavailable."
 
     if not documents:
         return "No relevant information was found in the PDF."
@@ -127,11 +149,18 @@ def rag_tool(query: str) -> str:
 
 # Tools
 
-search_tool = TavilySearch(
-    max_results=5,
-    topic="general",
-    search_depth="advanced"
-)
+try:
+    search_tool = TavilySearch(
+        max_results=5,
+        topic="general",
+        search_depth="advanced"
+    )
+except Exception:
+    # Keyless deployments (e.g. Streamlit Cloud without secrets) still start.
+    @tool
+    def search_tool(query: str) -> str:
+        """Search the internet for recent information."""
+        return "Web search is unavailable: TAVILY_API_KEY is not configured."
 
 
 @tool

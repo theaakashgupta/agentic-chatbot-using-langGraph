@@ -218,25 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-<<<<<<< HEAD
-
-
-
-
-
-.env
-
-
-.env
-venv/
-__pycache__/
-*.pyc
+venv312/
+faiss_db/
 chatbot.db
 chatbot.db-shm
 chatbot.db-wal
 get-docker.sh
-
-
-
-=======
->>>>>>> 1f9155f2dbdb26e01c279e39945aa14fe4a3f7df
