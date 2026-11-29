@@ -1,6 +1,6 @@
 from langgraph.graph import StateGraph, START, END
 from typing import TypedDict, Annotated
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mistralai import ChatMistralAI
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -25,13 +25,27 @@ from langgraph.types import interrupt, Command
 load_dotenv()
 
 
-# Prefer Mistral (has credits), else OpenAI, else Gemini
+# Build the list of LLM providers that have credentials configured.
+# If the preferred provider fails at request time (bad/expired key,
+# billing issue, rate limit), chat_node falls back to the next one
+# instead of crashing the app.
+llm_candidates = []
+
 if os.getenv("MISTRAL_API_KEY"):
-    llm = ChatMistralAI(model="open-mistral-nemo", temperature=0.7)
-elif os.getenv("OPENAI_API_KEY"):
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.7)
-else:
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7)
+    llm_candidates.append(
+        ("Mistral", ChatMistralAI(model="open-mistral-nemo", temperature=0.7))
+    )
+
+if os.getenv("OPENAI_API_KEY"):
+    llm_candidates.append(
+        ("OpenAI", ChatOpenAI(model="gpt-4o-mini", temperature=0.7))
+    )
+
+# Gemini is the default when nothing else is configured.
+if os.getenv("GOOGLE_API_KEY") or not llm_candidates:
+    llm_candidates.append(
+        ("Gemini", ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7))
+    )
 
 
 # Embeddings model
@@ -55,12 +69,19 @@ def ingest_rag_document(file_path):
 
 def get_retriever():
     DB_PATH = "faiss_db"
+
+    if not os.path.exists(DB_PATH):
+        raise FileNotFoundError(
+            "No document has been uploaded yet. "
+            "Upload a PDF first, then ask questions about it."
+        )
+
     vector_store = FAISS.load_local(
             folder_path=DB_PATH,
             embeddings=embeddings,
             allow_dangerous_deserialization=True
         )
-    
+
     retriever = vector_store.as_retriever(
         search_type="similarity",
         search_kwargs={"k": 4}
@@ -84,7 +105,11 @@ def rag_tool(query: str) -> str:
     Args:
         query: The question or search query used to retrieve PDF content.
     """
-    retriever = get_retriever()
+    try:
+        retriever = get_retriever()
+    except FileNotFoundError as error:
+        return str(error)
+
     documents = retriever.invoke(query)
 
     if not documents:
@@ -150,9 +175,37 @@ def get_stock_price(symbol: str) -> dict:
     Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA') 
     using Alpha Vantage with API key in the URL.
     """
-    url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&apikey=9MZO2JUBR7IFNTOI"
-    r = requests.get(url)
-    return r.json()
+    api_key = os.getenv("ALPHA_VANTAGE_API_KEY")
+
+    if not api_key:
+        return {
+            "status": "error",
+            "message": (
+                "Stock price service is not configured. "
+                "Set the ALPHA_VANTAGE_API_KEY environment variable."
+            ),
+        }
+
+    url = "https://www.alphavantage.co/query"
+
+    try:
+        r = requests.get(
+            url,
+            params={
+                "function": "GLOBAL_QUOTE",
+                "symbol": symbol,
+                "apikey": api_key,
+            },
+            timeout=10,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    except requests.RequestException as error:
+        return {
+            "status": "error",
+            "message": f"Could not fetch the stock price: {error}",
+        }
 
 
 
@@ -312,8 +365,11 @@ def get_current_weather(location: str) -> str:
 # Make tool list
 tools = [search_tool,calculator, get_stock_price,get_current_weather, rag_tool, purchase_stock]
 
-# Make the LLM tool-aware
-llm_with_tools = llm.bind_tools(tools)
+# Make every candidate LLM tool-aware
+llm_with_tools_candidates = [
+    (name, candidate.bind_tools(tools))
+    for name, candidate in llm_candidates
+]
 
 
 
@@ -356,9 +412,32 @@ def chat_node(state: ChatState):
         *state["messages"]
     ]
 
-    response = llm_with_tools.invoke(messages)
+    last_error = None
 
-    return {"messages": [response]}
+    for provider_name, llm_with_tools in llm_with_tools_candidates:
+
+        try:
+            response = llm_with_tools.invoke(messages)
+            return {"messages": [response]}
+
+        except Exception as error:
+            # Provider failed (auth, billing, rate limit, outage).
+            # Try the next configured provider before giving up.
+            last_error = error
+            continue
+
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "Sorry, I could not reach any AI provider right now "
+                    f"({type(last_error).__name__}). "
+                    "The app's API key may be missing, expired or out of "
+                    "credits. Please try again later."
+                )
+            )
+        ]
+    }
 
 
 
@@ -397,4 +476,3 @@ def get_all_threads():
         all_threads.add(ckpt.config['configurable']['thread_id'])
 
     return list(all_threads)
-
