@@ -50,6 +50,37 @@ def reset_chat():
     add_thread(st.session_state["thread_id"])
 
 
+# Build a human-friendly label for a conversation thread.
+# Uses the first user message, truncated; falls back to a counter.
+def get_thread_label(thread_id, position):
+
+    label_cache = st.session_state.setdefault("thread_labels", {})
+
+    if thread_id in label_cache:
+        return label_cache[thread_id]
+
+    label = None
+
+    try:
+        messages = load_conversation(thread_id)
+
+        for message in messages:
+
+            if isinstance(message, HumanMessage) and message.content:
+                text = str(message.content).strip().replace("\n", " ")
+                label = text[:40] + ("..." if len(text) > 40 else "")
+                break
+
+    except Exception:
+        label = None
+
+    if not label:
+        label = f"Chat {position}"
+
+    label_cache[thread_id] = label
+    return label
+
+
 # Load a previous conversation from the LangGraph checkpointer
 def load_conversation(thread_id):
 
@@ -370,11 +401,15 @@ if st.sidebar.button("New Chat"):
 
 # Display all conversation threads in reverse order
 # This shows the newest conversation first
-for thread_id in st.session_state["chat_threads"][::-1]:
+for position, thread_id in enumerate(
+    st.session_state["chat_threads"][::-1],
+    start=1,
+):
 
-    # Create one sidebar button for every conversation
+    # Create one sidebar button for every conversation,
+    # labelled with its first user message instead of the raw ID
     if st.sidebar.button(
-        str(thread_id),
+        get_thread_label(thread_id, position),
         key=thread_id
     ):
 
@@ -432,7 +467,7 @@ for message in st.session_state["message_history"]:
     with st.chat_message(message["role"]):
 
         # Display the message content
-        st.text(message["content"])
+        st.markdown(message["content"])
 
 
 # ========================= HITL approval interface =========================
@@ -583,7 +618,7 @@ if user_input:
 
     # Display the user's message in the chat interface
     with st.chat_message("user"):
-        st.text(user_input)
+        st.markdown(user_input)
 
     # Pass the current thread ID to LangGraph
     # LangGraph uses this ID to save and retrieve conversation memory
@@ -645,12 +680,15 @@ if user_input:
                             expanded=True,
                         )
 
-                # Stream ONLY assistant tokens
+                # Stream ONLY assistant tokens (skip empty chunks,
+                # e.g. pure tool-call messages)
                 if isinstance(
                     message_chunk,
                     AIMessage
                 ):
-                    yield message_chunk.content
+
+                    if message_chunk.content:
+                        yield message_chunk.content
 
             # ========================= HITL ADDED =========================
 
@@ -678,9 +716,18 @@ if user_input:
 
             # =============================================================
 
-        ai_message = st.write_stream(
-            ai_only_stream()
-        )
+        try:
+            ai_message = st.write_stream(
+                ai_only_stream()
+            )
+
+        except Exception as error:
+            # Never let a backend failure crash the whole app run.
+            ai_message = (
+                "Sorry, something went wrong while generating the reply "
+                f"({type(error).__name__}). Please try again."
+            )
+            st.error(ai_message)
 
         # Finalize only if a tool was actually used
         if status_holder["box"] is not None:
@@ -705,10 +752,11 @@ if user_input:
                 )
 
     # Save the complete assistant response in Streamlit session state
-    st.session_state["message_history"].append({
-        "role": "assistant",
-        "content": ai_message
-    })
+    if ai_message:
+        st.session_state["message_history"].append({
+            "role": "assistant",
+            "content": ai_message
+        })
 
     # ========================= HITL ADDED =========================
 
