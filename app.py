@@ -1,7 +1,8 @@
 from backend import (
     chatbot,
     get_all_threads,
-    ingest_rag_document
+    ingest_rag_document,
+    LLM_CONFIG_ERROR,
 )
 
 from langchain_core.messages import (
@@ -298,8 +299,13 @@ def resume_hitl_execution(decision):
 
     except Exception as error:
 
+        print(
+            f"[app] resume failed: {type(error).__name__}: {error}",
+            flush=True,
+        )
+
         st.error(
-            f"Could not resume the requested action: {error}"
+            "Could not resume the requested action. Please try again."
         )
 
 
@@ -312,6 +318,13 @@ st.set_page_config(
 
 # Display the main application title
 st.title("Agentic Chatbot with LangGraph")
+
+
+# Tell the visitor plainly when the deployment has no usable AI provider,
+# instead of letting the first message fail.
+if LLM_CONFIG_ERROR:
+
+    st.error(LLM_CONFIG_ERROR)
 
 
 # Create message_history when the app runs for the first time
@@ -499,8 +512,12 @@ submission = st.chat_input(
     accept_file=True,
     file_type=["pdf"],
 
-    # Disable input while waiting for human approval
-    disabled=current_thread_has_pending_hitl
+    # Disable input while waiting for human approval, or when the app has
+    # no AI provider to answer with.
+    disabled=(
+        current_thread_has_pending_hitl
+        or bool(LLM_CONFIG_ERROR)
+    )
 )
 
 
@@ -645,11 +662,12 @@ if user_input:
                             expanded=True,
                         )
 
-                # Stream ONLY assistant tokens
+                # Stream ONLY assistant text; pure tool-call messages
+                # carry no content and would render as empty chunks
                 if isinstance(
                     message_chunk,
                     AIMessage
-                ):
+                ) and message_chunk.content:
                     yield message_chunk.content
 
             # ========================= HITL ADDED =========================
@@ -678,9 +696,27 @@ if user_input:
 
             # =============================================================
 
-        ai_message = st.write_stream(
-            ai_only_stream()
-        )
+        try:
+
+            ai_message = st.write_stream(
+                ai_only_stream()
+            )
+
+        except Exception as error:
+
+            # A provider failure must not surface a Python traceback in the
+            # chat window. Keep the detail in the server logs.
+            print(
+                f"[app] chat stream failed: {type(error).__name__}: {error}",
+                flush=True,
+            )
+
+            ai_message = (
+                "Sorry, the AI provider did not answer that request. "
+                "Please try again in a moment."
+            )
+
+            st.error(ai_message)
 
         # Finalize only if a tool was actually used
         if status_holder["box"] is not None:
@@ -705,10 +741,12 @@ if user_input:
                 )
 
     # Save the complete assistant response in Streamlit session state
-    st.session_state["message_history"].append({
-        "role": "assistant",
-        "content": ai_message
-    })
+    if ai_message:
+
+        st.session_state["message_history"].append({
+            "role": "assistant",
+            "content": ai_message
+        })
 
     # ========================= HITL ADDED =========================
 
