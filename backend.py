@@ -1,10 +1,10 @@
-from langgraph.graph import StateGraph, START, END
+from langgraph.graph import StateGraph, START
 from typing import TypedDict, Annotated
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, SystemMessage, AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mistralai import ChatMistralAI
 from langchain_ollama import ChatOllama
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_openai import ChatOpenAI
 from dotenv import load_dotenv
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
@@ -17,20 +17,48 @@ import requests
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.embeddings import FastEmbedEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
-import os 
+import os
 from typing import Any
-from langgraph.types import interrupt, Command
+from langgraph.types import interrupt
 
 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def _load_streamlit_secrets_into_env():
+    """
+    Copy Streamlit secrets into the process environment.
+
+    Streamlit Community Cloud hands secrets to the app through ``st.secrets``
+    and not through environment variables, so anything that reads
+    ``os.getenv`` would never see them. Real environment variables win, so
+    local runs and Docker keep working exactly as before.
+    """
+
+    try:
+        import streamlit as st
+
+        for key, value in st.secrets.items():
+
+            if isinstance(value, (str, int, float, bool)) and key not in os.environ:
+                os.environ[key] = str(value)
+
+    except Exception:
+        # Not running under Streamlit, or the app has no secrets configured.
+        pass
+
+
+_load_streamlit_secrets_into_env()
 load_dotenv()
 
 
-# Prefer a free local Ollama model; if it is not running (e.g. Streamlit Cloud),
-# fall back to a free keyless endpoint so no secrets are required.
-llm_provider = os.getenv("LLM_PROVIDER", "ollama").lower()
-grok_api_key = os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY")
+# LLM_PROVIDER is optional. Leave it unset to use whichever provider has a
+# key, or set it to force one: openai | mistral | gemini | grok | ollama |
+# pollinations.
+llm_provider = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+
 ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
 
@@ -42,38 +70,179 @@ def ollama_available(base_url):
         return False
 
 
-if llm_provider == "ollama" and ollama_available(ollama_base_url):
-    llm = ChatOllama(
-        model=os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b"),
-        base_url=ollama_base_url,
-        temperature=0.7,
-        keep_alive=-1,
-    )
-elif llm_provider in ("ollama", "pollinations"):
-    # Anonymous tier: no API key needed.
-    llm = ChatOpenAI(
-        model=os.getenv("POLLINATIONS_MODEL", "openai"),
-        api_key="keyless",
-        base_url="https://text.pollinations.ai/openai",
-        temperature=0.7,
-    )
-elif grok_api_key:
-    # xAI's API is OpenAI-compatible. Keys from console.x.ai start with "xai-".
-    llm = ChatOpenAI(
-        model=os.getenv("GROK_MODEL", "grok-4.7"),
-        temperature=0.7,
-        api_key=grok_api_key,
-        base_url=os.getenv("GROK_BASE_URL", "https://api.x.ai/v1"),
-    )
-elif os.getenv("MISTRAL_API_KEY"):
-    llm = ChatMistralAI(model="open-mistral-nemo", temperature=0.7)
-elif os.getenv("OPENAI_API_KEY"):
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.7)
-else:
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7)
+def _provider_factories():
+    """
+    Return (name, required_setting, factory) for every provider whose
+    credentials are present.
+    """
+
+    providers = []
+
+    if os.getenv("OPENAI_API_KEY"):
+        providers.append((
+            "OpenAI",
+            "OPENAI_API_KEY",
+            lambda: ChatOpenAI(
+                model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                temperature=0.7,
+            ),
+        ))
+
+    if os.getenv("MISTRAL_API_KEY"):
+        providers.append((
+            "Mistral",
+            "MISTRAL_API_KEY",
+            lambda: ChatMistralAI(
+                model=os.getenv("MISTRAL_MODEL", "open-mistral-nemo"),
+                temperature=0.7,
+            ),
+        ))
+
+    if os.getenv("GOOGLE_API_KEY"):
+        providers.append((
+            "Gemini",
+            "GOOGLE_API_KEY",
+            lambda: ChatGoogleGenerativeAI(
+                model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                temperature=0.7,
+            ),
+        ))
+
+    grok_api_key = os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY")
+
+    if grok_api_key:
+        providers.append((
+            "Grok",
+            "XAI_API_KEY",
+            lambda: ChatOpenAI(
+                model=os.getenv("GROK_MODEL", "grok-4.7"),
+                temperature=0.7,
+                api_key=grok_api_key,
+                base_url=os.getenv("GROK_BASE_URL", "https://api.x.ai/v1"),
+            ),
+        ))
+
+    # Ollama is a local-only option, so it is probed only when it is asked for.
+    if llm_provider == "ollama" or os.getenv("OLLAMA_BASE_URL"):
+
+        if ollama_available(ollama_base_url):
+            providers.append((
+                "Ollama",
+                "OLLAMA_BASE_URL",
+                lambda: ChatOllama(
+                    model=os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b"),
+                    base_url=ollama_base_url,
+                    temperature=0.7,
+                    keep_alive=-1,
+                ),
+            ))
+
+    # Keyless public endpoint, opt-in only. Its anonymous tier is rate limited
+    # and rejects tool-calling streams, so it must never be an automatic
+    # fallback for a deployed app.
+    if llm_provider == "pollinations":
+        providers.append((
+            "Pollinations",
+            "POLLINATIONS_MODEL",
+            lambda: ChatOpenAI(
+                model=os.getenv("POLLINATIONS_MODEL", "openai"),
+                api_key="keyless",
+                base_url="https://text.pollinations.ai/openai",
+                temperature=0.7,
+            ),
+        ))
+
+    return providers
 
 
-# Embeddings model: local and free, no API key needed (works with Grok-only setups)
+_PROVIDER_ALIASES = {
+    "openai": "OpenAI",
+    "mistral": "Mistral",
+    "gemini": "Gemini",
+    "google": "Gemini",
+    "grok": "Grok",
+    "xai": "Grok",
+    "ollama": "Ollama",
+    "pollinations": "Pollinations",
+}
+
+_PROVIDER_SETTING = {
+    "OpenAI": "OPENAI_API_KEY",
+    "Mistral": "MISTRAL_API_KEY",
+    "Gemini": "GOOGLE_API_KEY",
+    "Grok": "XAI_API_KEY",
+    "Ollama": "OLLAMA_BASE_URL",
+    "Pollinations": "POLLINATIONS_MODEL",
+}
+
+
+def _select_llms():
+    """
+    Pick the chat models to use.
+
+    Returns (candidates, config_error) where candidates is an ordered list of
+    (name, llm) and config_error is a friendly sentence when nothing usable
+    is configured. The first candidate is the one LLM_PROVIDER asked for, or
+    the first provider with a key; the rest stay as fallbacks.
+    """
+
+    providers = _provider_factories()
+    available_names = [name for name, _, _ in providers]
+
+    if llm_provider and llm_provider != "auto":
+
+        requested = _PROVIDER_ALIASES.get(llm_provider, llm_provider.title())
+
+        if requested not in available_names:
+
+            setting = _PROVIDER_SETTING.get(requested, "its API key")
+
+            return [], (
+                f"LLM_PROVIDER is set to \"{requested}\" but {setting} is not "
+                "configured. Add that key to the app secrets, or remove "
+                "LLM_PROVIDER to use whichever provider key is available."
+            )
+
+        providers.sort(key=lambda item: 0 if item[0] == requested else 1)
+
+    if not providers:
+
+        return [], (
+            "This chatbot has no AI provider configured, so it cannot answer "
+            "yet. Add one of OPENAI_API_KEY, MISTRAL_API_KEY or "
+            "GOOGLE_API_KEY to the app secrets and reboot the app."
+        )
+
+    candidates = []
+
+    for name, _, factory in providers:
+
+        try:
+            candidates.append((name, factory()))
+
+        except Exception as error:
+            print(
+                f"[llm] could not start {name}: {type(error).__name__}: {error}",
+                flush=True,
+            )
+
+    if not candidates:
+
+        return [], (
+            "No AI provider could be started with the configured keys. "
+            "Check the API keys in the app secrets."
+        )
+
+    return candidates, None
+
+
+llm_candidates, LLM_CONFIG_ERROR = _select_llms()
+
+LLM_NAMES = [name for name, _ in llm_candidates]
+
+
+# Embeddings model: local and free, no API key needed, so PDF RAG keeps
+# working whichever chat provider is configured.
 embeddings = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5")
 
 
@@ -156,7 +325,7 @@ try:
         search_depth="advanced"
     )
 except Exception:
-    # Keyless deployments (e.g. Streamlit Cloud without secrets) still start.
+    # Deployments without a Tavily key still start; the tool explains itself.
     @tool
     def search_tool(query: str) -> str:
         """Search the internet for recent information."""
@@ -193,12 +362,38 @@ def calculator(expression: str) -> str:
 @tool
 def get_stock_price(symbol: str) -> dict:
     """
-    Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA') 
-    using Alpha Vantage with API key in the URL.
+    Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA')
+    using Alpha Vantage. The API key is read from ALPHA_VANTAGE_API_KEY.
     """
-    url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&apikey=9MZO2JUBR7IFNTOI"
-    r = requests.get(url)
-    return r.json()
+    api_key = os.getenv("ALPHA_VANTAGE_API_KEY")
+
+    if not api_key:
+        return {
+            "status": "error",
+            "message": (
+                "Stock prices are not configured on this deployment. "
+                "Set the ALPHA_VANTAGE_API_KEY secret to enable this tool."
+            ),
+        }
+
+    try:
+        response = requests.get(
+            "https://www.alphavantage.co/query",
+            params={
+                "function": "GLOBAL_QUOTE",
+                "symbol": symbol,
+                "apikey": api_key,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    except requests.RequestException as error:
+        return {
+            "status": "error",
+            "message": f"Could not fetch the stock price: {error}",
+        }
 
 
 
@@ -358,8 +553,11 @@ def get_current_weather(location: str) -> str:
 # Make tool list
 tools = [search_tool,calculator, get_stock_price,get_current_weather, rag_tool, purchase_stock]
 
-# Make the LLM tool-aware
-llm_with_tools = llm.bind_tools(tools)
+# Make every candidate LLM tool-aware
+llm_with_tools_candidates = [
+    (name, candidate.bind_tools(tools))
+    for name, candidate in llm_candidates
+]
 
 
 
@@ -402,9 +600,48 @@ def chat_node(state: ChatState):
         *state["messages"]
     ]
 
-    response = llm_with_tools.invoke(messages)
+    if not llm_with_tools_candidates:
 
-    return {"messages": [response]}
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        LLM_CONFIG_ERROR
+                        or "The chatbot is not configured with an AI provider yet."
+                    )
+                )
+            ]
+        }
+
+    failures = []
+
+    for provider_name, llm_with_tools in llm_with_tools_candidates:
+
+        try:
+            response = llm_with_tools.invoke(messages)
+            return {"messages": [response]}
+
+        except Exception as error:
+            # Wrong model name, expired key, no credit, provider outage.
+            # Log it for the app logs and try the next provider.
+            print(
+                f"[chat_node] {provider_name} failed: "
+                f"{type(error).__name__}: {error}",
+                flush=True,
+            )
+            failures.append(f"{provider_name}: {type(error).__name__}")
+
+    return {
+        "messages": [
+            AIMessage(
+                content=(
+                    "Sorry, I could not get a reply from the AI provider just "
+                    f"now ({'; '.join(failures)}). Please try again in a moment. "
+                    "If this keeps happening, the API key needs to be checked."
+                )
+            )
+        ]
+    }
 
 
 
@@ -443,4 +680,3 @@ def get_all_threads():
         all_threads.add(ckpt.config['configurable']['thread_id'])
 
     return list(all_threads)
-
