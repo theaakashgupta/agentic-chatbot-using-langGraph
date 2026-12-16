@@ -98,12 +98,13 @@ def _provider_factories():
             ),
         ))
 
-    if os.getenv("GOOGLE_API_KEY"):
+    # Google's own docs name this key GEMINI_API_KEY, so accept both.
+    if os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"):
         providers.append((
             "Gemini",
             "GOOGLE_API_KEY",
             lambda: ChatGoogleGenerativeAI(
-                model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
                 temperature=0.7,
             ),
         ))
